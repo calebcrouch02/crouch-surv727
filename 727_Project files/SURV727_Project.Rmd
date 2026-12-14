@@ -1,0 +1,417 @@
+---
+title: "SURV727 - Project"
+author: "Caleb Crouch"
+date: "2026-11-27"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+ID List:
+- pjGvA-D0Fcs: Trump 2026, C-SPAN
+- 7V01QvlQels: Biden 2024, C-SPAN
+- sfe2sOi-apk: Biden 2023, C-SPAN
+- peWlRgDqUz4: Biden 2022, C-SPAN
+- qK9Ft80SMmc: Trump 2020, C-SPAN
+- w4FyVGtMa4s: Trump 2019, CNN (brief look at comments suggested that bias was not likely to be an issue here, largely pro-Trump)
+- ATFwMO9CebA: Trump 2018, C-SPAN
+- t9C6iEVn3aY: Obama 2016, C-SPAN
+- au2knz6nExI:  Obama 2015, ABC
+- UZdl44R6HEQ: Obama 2014, WSJ
+- CKwE2EGsfMk: Obama 2013, WSJ
+- RLYphVUutTs: Obama 2012, C-SPAN
+
+```{r}
+library(httr)
+library(jsonlite)
+library(dplyr)
+library(tibble)
+
+api_key <- Sys.getenv("YOUTUBE_API_KEY")
+# API URL
+url <- "https://www.googleapis.com/youtube/v3/commentThreads"
+
+# Video information
+videos <- tibble(
+  video_id = c(
+    "pjGvA-D0Fcs",
+    "7V01QvlQels",
+    "sfe2sOi-apk",
+    "peWlRgDqUz4",
+    "qK9Ft80SMmc",
+    "w4FyVGtMa4s",
+    "ATFwMO9CebA",
+    "t9C6iEVn3aY",
+    "au2knz6nExI",
+    "UZdl44R6HEQ",
+    "CKwE2EGsfMk",
+    "RLYphVUutTs"
+  ),
+  president = c(
+    "Trump", "Biden", "Biden", "Biden",
+    "Trump", "Trump", "Trump", "Obama",
+    "Obama", "Obama", "Obama", "Obama"
+  ),
+  year = c(
+    2026, 2024, 2023, 2022,
+    2020, 2019, 2018, 2016,
+    2015, 2014, 2013, 2012
+  ),
+  channel = c(
+    "C-SPAN", "C-SPAN", "C-SPAN", "C-SPAN",
+    "C-SPAN", "CNN", "C-SPAN", "C-SPAN",
+    "ABC", "WSJ", "WSJ", "C-SPAN"
+  )
+)
+
+# Store comments from all videos
+all_comments <- list()
+
+# Number of comments per video
+target_n <- 500
+
+# Loop through videos
+for (i in 1:nrow(videos)) {
+
+  video_id <- videos$video_id[i]
+
+  # Store pages for current video
+  page_list <- list()
+  page_token <- NULL
+
+  # Retrieve comments using pagination
+  repeat {
+
+    response <- GET(
+      url,
+      query = list(
+        part = "snippet",
+        videoId = video_id,
+        maxResults = 100,
+        textFormat = "plainText",
+        order = "time",
+        key = api_key,
+        pageToken = page_token
+      )
+    )
+
+    stop_for_status(response)
+
+    data <- fromJSON(content(response, "text"))
+
+    # Store comments from current page
+    page_list[[length(page_list) + 1]] <- data$items
+
+    # Get next page token
+    page_token <- data$nextPageToken
+
+    # Stop if target reached or no more pages
+    if (sum(sapply(page_list, nrow)) >= target_n ||
+        is.null(page_token)) break
+  }
+
+  # Combine pages and keep up to target_n comments
+  video_comments <- bind_rows(page_list) %>%
+    slice_head(n = target_n)
+
+  # Extract relevant variables and add video information
+  all_comments[[i]] <- tibble(
+    video_id = video_id,
+    president = videos$president[i],
+    year = videos$year[i],
+    channel = videos$channel[i],
+    author = video_comments$snippet$topLevelComment$snippet$authorDisplayName,
+    comment = video_comments$snippet$topLevelComment$snippet$textOriginal,
+    published_at = video_comments$snippet$topLevelComment$snippet$publishedAt,
+    likes = video_comments$snippet$topLevelComment$snippet$likeCount,
+    replies = video_comments$snippet$totalReplyCount
+  )
+
+  print(paste(
+    "Collected", nrow(all_comments[[i]]),
+    "comments for", videos$president[i], videos$year[i]
+  ))
+}
+
+# Combine all videos into one dataframe
+comments_all <- bind_rows(all_comments)
+
+# Check results
+dim(comments_all)
+head(comments_all)
+comments_all %>% group_by(video_id) %>% summarise(n = n())
+
+write.csv(comments_all, "~/Desktop/SOTU_comments.csv")
+```
+
+```{r}
+library(dplyr)
+library(stringr)
+library(cld3)
+
+# Read comments
+comments_all <- read.csv("~/Desktop/SOTU_comments.csv")
+
+# Filter and preprocess English comments
+comments_filtered <- comments_all %>%
+  filter(!is.na(comment), str_trim(comment) != "") %>%
+  mutate(language = detect_language(comment)) %>%
+  filter(language == "en") %>%
+  mutate(
+    # Preserve original comment
+    comment_original = comment,
+
+    # Clean text
+    comment = str_remove_all(comment, "https?://\\S+|www\\.\\S+"),
+    comment = str_replace_all(comment, "&amp;|&quot;|&#39;", " "),
+    comment = str_remove_all(comment, "@\\w+"),
+    comment = str_replace_all(comment, "#", ""),
+    comment = str_squish(comment),
+
+    # Lowercase and count words
+    comment_clean = str_to_lower(comment),
+    word_count = str_count(comment_clean, boundary("word")),
+
+    # Identify comments containing no letters
+    no_letters = !str_detect(comment_clean, "\\p{L}")
+    )
+comments_analysis <- comments_filtered %>%
+  filter(!no_letters)
+```
+
+```{r}
+# Comment length distribution
+summary(comments_analysis$word_count)
+
+# Proportion of short comments
+comments_analysis %>%
+  summarise(
+    total = n(),
+    under_3_words = sum(word_count < 3),
+    under_5_words = sum(word_count < 5),
+    pct_under_3 = mean(word_count < 3) * 100,
+    pct_under_5 = mean(word_count < 5) * 100
+  )
+
+# Most frequent short comments
+comments_analysis %>%
+  filter(word_count <= 3) %>%
+  count(comment_clean, sort = TRUE) %>%
+  head(30)
+
+write.csv(comments_analysis, "~/Desktop/comments_analysis.csv")
+```
+
+```{r}
+library(sentimentr)
+comments_analysis <- read.csv("~/Desktop/comments_analysis.csv")
+
+# Calculate sentiment for each comment
+sentiment_results <- sentiment_by(
+  comments_analysis$comment_clean
+)
+
+# Add sentiment scores to original dataset
+comments_analysis <- comments_analysis %>%
+  mutate(
+    sentiment_score = sentiment_results$ave_sentiment
+  )
+
+comments_analysis <- comments_analysis %>%
+  mutate(
+    sentiment_category = case_when(
+      sentiment_score > 0 ~ "Positive",
+      sentiment_score < 0 ~ "Negative",
+      sentiment_score == 0 ~ "Neutral"
+    )
+  )
+```
+
+```{r}
+# Sentiment category counts
+comments_analysis %>%
+  count(sentiment_category) %>%
+  mutate(
+    percentage = n / sum(n) * 100
+  )
+
+# Summary of sentiment scores
+summary(comments_analysis$sentiment_score)
+
+# Average sentiment
+mean(comments_analysis$sentiment_score, na.rm = TRUE)
+
+comments_analysis %>%
+  group_by(president, year) %>%
+  summarise(
+    n_comments = n(),
+    mean_sentiment = mean(sentiment_score, na.rm = TRUE),
+    sd_sentiment = sd(sentiment_score, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+library(ggplot2)
+sentiment_year <- comments_analysis %>%
+  mutate(comment_year = as.integer(substr(published_at, 1, 4))) %>%
+  group_by(president, comment_year) %>%
+  summarise(
+    mean_sentiment = mean(sentiment_score, na.rm = TRUE),
+    n_comments = n(),
+    .groups = "drop"
+  )
+
+ggplot(sentiment_year,
+       aes(x = comment_year, y = mean_sentiment,
+           color = president, group = president)) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Average Comment Sentiment by President Over Time",
+    x = "Comment Publication Year",
+    y = "Average Sentiment Score",
+    color = "President"
+  ) +
+  theme_minimal()
+
+
+# Presidential administration periods
+presidency <- data.frame(
+  start = c(2012, 2017, 2021, 2025),
+  end = c(2017, 2021, 2025, 2027),
+  administration = c(
+    "Obama",
+    "Trump (1st term)",
+    "Biden",
+    "Trump (2nd term)"
+  ))
+
+
+overall_year <- comments_analysis %>%
+  mutate(comment_year = as.integer(substr(published_at, 1, 4))) %>%
+  group_by(comment_year) %>%
+  summarise(
+    overall_mean = mean(sentiment_score, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(sentiment_year,
+       aes(x = comment_year, y = mean_sentiment,
+           color = president, group = president)) +
+
+  geom_rect(
+    data = presidency,
+    aes(xmin = start, xmax = end,
+        ymin = -Inf, ymax = Inf,
+        fill = administration),
+    inherit.aes = FALSE,
+    alpha = 0.15
+  ) +
+
+  geom_line(linewidth = 1) +
+  geom_point() +
+  geom_line(
+  data = overall_year,
+  aes(x = comment_year, y = overall_mean,
+      group = 1),
+  inherit.aes = FALSE,
+  color = "black",
+  linetype = "dotted",
+  linewidth = 1.2
+) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+
+  scale_fill_manual(values = c(
+    "Obama" = "lightblue",
+    "Trump (1st term)" = "lightcoral",
+    "Biden" = "lightgreen",
+    "Trump (2nd term)" = "gold"
+  )) +
+
+  labs(
+    title = "Average Comment Sentiment by President Over Time",
+    x = "Comment Publication Year",
+    y = "Average Sentiment Score",
+    color = "Video President",
+    fill = "Presidential Administration"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+set.seed(123)
+
+sample_comments <- comments_analysis %>%
+  slice_sample(n = 500)
+
+write.csv(sample_comments, "~/Desktop/sample_comments.csv")
+
+labelled_comments <- read.csv("~/Desktop/comments_manually_labelled.csv")
+
+library(caret)
+unique(labelled_comments$manual_sentiment)
+
+unique(labelled_comments$sentiment_category)
+
+cm_sentiment <- table(
+  Predicted = labelled_comments$sentiment_category,
+  Actual = labelled_comments$manual_comment_sentiment
+)
+
+# Calculate metrics
+confusionMatrix(cm_sentiment)
+
+cm_stance <- table(
+  Predicted = labelled_comments$sentiment_category,
+  Actual = labelled_comments$manual_sentiment
+)
+
+confusionMatrix(cm_stance)
+
+
+library(tidyverse)
+
+performance <- data.frame(
+  Metric = rep(c("Accuracy", "Cohen's Kappa", "Balanced Accuracy"), 2),
+  Task = rep(c("General Sentiment", "Stance"), each = 3),
+  Value = c(
+    0.652, 0.4062, 0.7303,
+    0.502, 0.2012, 0.6005
+  )
+)
+
+performance$Metric <- factor(
+  performance$Metric,
+  levels = c("Accuracy", "Cohen's Kappa", "Balanced Accuracy")
+)
+
+ggplot(performance, aes(x = Metric, y = Value, fill = Task)) +
+  geom_col(position = "dodge", width = 0.7) +
+  geom_text(
+    aes(label = sprintf("%.3f", Value)),
+    position = position_dodge(width = 0.7),
+    vjust = -0.4,
+    size = 3.5
+  ) +
+  scale_y_continuous(
+    limits = c(0, 0.85),
+    breaks = seq(0, 0.8, 0.1)
+  ) +
+  labs(
+    title = "SentimentR Classification Performance",
+    x = NULL,
+    y = "Performance",
+    fill = "Classification Task"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
